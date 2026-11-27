@@ -3,6 +3,7 @@
 import re
 import time
 from dataclasses import dataclass
+from functools import partial
 from threading import Lock
 from typing import TYPE_CHECKING, ClassVar, NoReturn
 
@@ -40,6 +41,7 @@ from shelfmark.release_sources.prowlarr.api import (
     ProwlarrSearchError,
 )
 from shelfmark.release_sources.prowlarr.cache import cache_release
+from shelfmark.release_sources.prowlarr.mam_query import mam_fallback_queries, mam_query
 from shelfmark.release_sources.prowlarr.utils import (
     build_source_id,
     coerce_float_like,
@@ -1009,16 +1011,33 @@ class ProwlarrSource(ReleaseSource):
                     _raise_timeout_error(f"Prowlarr search timed out after {int(search_budget)}s")
 
             def search_indexers(
-                query: str, cats: list[int] | None, *, enriched_query: str | None = None
+                query: str,
+                cats: list[int] | None,
+                *,
+                enriched_query: str | None = None,
+                enriched_only: bool = False,
             ) -> _IndexerSearchOutcome:
                 """Search indexers with given categories via Torznab/Newznab."""
                 outcome = _IndexerSearchOutcome(results=[])
                 target_indexer_ids = self._get_search_indexer_ids(client, indexer_ids, cats)
+                if enriched_only:
+                    target_indexer_ids = [
+                        i for i in target_indexer_ids if i in enriched_indexer_ids_set
+                    ]
                 if not target_indexer_ids:
                     return outcome
 
                 for indexer_id in target_indexer_ids:
-                    _check_timeout()
+                    # A fallback that runs out of budget keeps what it found, and its
+                    # requests may only use what is left of the budget.
+                    torznab_search = client.torznab_search
+                    if enriched_only:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        torznab_search = partial(torznab_search, read_timeout=remaining)
+                    else:
+                        _check_timeout()
                     indexer_query = (
                         enriched_query
                         if indexer_id in enriched_indexer_ids_set and enriched_query
@@ -1026,7 +1045,7 @@ class ProwlarrSource(ReleaseSource):
                     )
                     outcome.attempted += 1
                     try:
-                        raw = client.torznab_search(
+                        raw = torznab_search(
                             indexer_id=indexer_id,
                             query=indexer_query,
                             categories=cats,
@@ -1037,6 +1056,7 @@ class ProwlarrSource(ReleaseSource):
                         # is not "no results" either - record it so the caller can
                         # report a failed search instead of an empty one.
                         outcome.failed += 1
+                        failed_indexer_ids.add(indexer_id)
                         outcome.last_error = str(e)
                         continue
                     if raw:
@@ -1049,11 +1069,19 @@ class ProwlarrSource(ReleaseSource):
             attempted_searches = 0
             failed_searches = 0
             last_search_error: str | None = None
+            sent_enriched_queries: set[str] = set()
+            failed_indexer_ids: set[int] = set()
 
             for idx, variant in enumerate(variants, start=1):
                 _check_timeout()
                 query = variant.title
-                enriched_query = variant.query  # title + author
+                # A manual query is the user's own words and goes out untouched.
+                enriched_query = (
+                    variant.query
+                    if plan.manual_query
+                    else mam_query(variant.title, variant.author, book.series_name)
+                )
+                sent_enriched_queries.add(enriched_query)
 
                 if len(variants) > 1:
                     logger.debug("Prowlarr query %s/%s: '%s'", idx, len(variants), query)
@@ -1097,6 +1125,45 @@ class ProwlarrSource(ReleaseSource):
                             continue
                         seen_keys.add(key)
                     all_results.append(r)
+
+            # Retry MAM with looser queries, from the provider's full title rather than
+            # its search_title, until one finds something, whatever other indexers found.
+            # Never after a failed MAM request, and never past the budget: running out
+            # here still means "nothing found".
+            if (
+                enriched_indexer_ids_set
+                and not plan.manual_query
+                and not failed_indexer_ids & enriched_indexer_ids_set
+                and not any(
+                    _coerce_indexer_id(r.get("indexerId")) in enriched_indexer_ids_set
+                    for r in all_results
+                )
+            ):
+                fallback_cats = None if self.last_search_type == "expanded" else categories
+                for fallback_query in mam_fallback_queries(
+                    book.title or variants[0].title,
+                    plan.author,
+                    plan.isbn_candidates,
+                    series_name=book.series_name,
+                    already_sent=sent_enriched_queries,
+                ):
+                    if time.monotonic() > deadline:
+                        break
+                    logger.info(
+                        "Prowlarr: no MyAnonamouse results, retrying as '%s'", fallback_query
+                    )
+                    outcome = search_indexers(
+                        query=fallback_query,
+                        cats=fallback_cats,
+                        enriched_query=fallback_query,
+                        enriched_only=True,
+                    )
+                    attempted_searches += outcome.attempted
+                    failed_searches += outcome.failed
+                    last_search_error = outcome.last_error or last_search_error
+                    all_results.extend(outcome.results)
+                    if outcome.results or outcome.failed:
+                        break
 
             if failed_searches:
                 logger.warning(
